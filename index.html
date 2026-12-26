@@ -1,0 +1,1421 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>大肥鲸切屏摸鱼大师</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-touch-callout: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #081224;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    touch-action: manipulation;
+  }
+  #stage-wrap {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 50% 28%, #162e57 0%, #081224 80%);
+  }
+  canvas {
+    display: block;
+    touch-action: manipulation;
+    box-shadow: 0 18px 60px rgba(0, 0, 0, 0.6);
+  }
+</style>
+</head>
+<body>
+<div id="stage-wrap">
+  <canvas id="game"></canvas>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // 1. 基础配置与视觉色板（严格 9:16，中轴居中 x=360，避开右侧 1/6 与底部安全区）
+  // =========================================================================
+  const W = 720;
+  const H = 1280;
+  const BEST_KEY = 'dfj_moyu_best_v1';
+  const SAFE_RIGHT = 588;
+
+  const COLORS = {
+    wallTop: '#0C1E3A',
+    wallBot: '#152F59',
+    deskTop: '#C89B6E',
+    deskFront: '#9E734B',
+    ink: '#0A162B',
+    whaleBlue: '#4FA8E8',
+    whaleLight: '#7EC4F7',
+    yellow: '#FFD23F',
+    dangerRed: '#FF3B30',
+    safeGreen: '#2ECC71',
+    codeBg: '#0E1726',
+    gameBg: '#1C1042',
+    white: '#FFFFFF'
+  };
+
+  const QUOTES = {
+    play: ['趁老板不在打一把！', '这波操作直接起飞！', '带薪上分真香~', '再赢一局就写代码！', '键盘冒烟，快乐翻倍！'],
+    work: ['正在优化核心架构…', 'Bug 都是别人写的…', '我在认真写需求文档', '嗯嗯，这个接口很复杂', '假装在看日志…'],
+    clutch: ['好险！Alt+Tab 冒烟了！', '极限卡点！CPU 干烧！', '手速 0.01 秒，无敌！', '心脏差点停跳！'],
+    bossOk: ['小鲸很努力嘛！', '嗯，代码写得不错', '继续保持，年底画大饼', '不错，晚上加个班？'],
+    bossFake: ['哦，我只是路过接水', '没事，我拿个快递'],
+    bossReturn: ['杀个回马枪！看你摸不摸！', '我忘了说一件事…'],
+    caught: ['明天不用来了！', '上班打游戏？！收拾纸箱！', '绩效直接给你打 C！']
+  };
+
+  const CODE_LINES = [
+    'const whale = new CoreEngine();',
+    'async function fixProdBug(id) {',
+    '  await db.optimizeQuery(id);',
+    '  return { status: "OK", ms: 4 };',
+    '} // TODO: refactor before Q4',
+    'export default memo(Dashboard);',
+    'INFO  [worker] cache hit 99.4%',
+    'PASS  tests/auth.spec.ts (12ms)',
+    'git commit -m "perf: 10x faster"',
+    'Building production bundle...'
+  ];
+
+  // =========================================================================
+  // 2. Canvas 与 DPR 自适应
+  // =========================================================================
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  let viewScale = 1;
+  let dpr = 1;
+
+  function resizeCanvas() {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const targetRatio = W / H;
+    let cssW = vw;
+    let cssH = vh;
+    if (vw / vh > targetRatio) {
+      cssH = vh;
+      cssW = Math.round(vh * targetRatio);
+    } else {
+      cssW = vw;
+      cssH = Math.round(vw / targetRatio);
+    }
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    viewScale = cssW / W;
+  }
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  // =========================================================================
+  // 3. 本地 Q 版精灵预加载（零外部请求）
+  // =========================================================================
+  const SPRITE_URLS = {
+    play: 'assets/moyu_play.png',
+    work: 'assets/moyu_work.png',
+    caught: 'assets/moyu_caught.png',
+    boss: 'assets/boss_peek.png'
+  };
+  const sprites = {};
+  Object.keys(SPRITE_URLS).forEach((k) => {
+    const img = new Image();
+    img.src = SPRITE_URLS[k];
+    sprites[k] = img;
+  });
+  function getSprite(k) {
+    const img = sprites[k];
+    return img && img.complete && img.naturalWidth > 0 ? img : null;
+  }
+
+  // =========================================================================
+  // 4. WebAudio 零外链合成音效引擎 + 震动反馈
+  // =========================================================================
+  const AudioEngine = {
+    ctx: null,
+    muted: false,
+
+    unlock() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        this.ctx = new AC();
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+    },
+
+    vibrate(pat) {
+      if (this.muted) return;
+      try {
+        if (navigator && typeof navigator.vibrate === 'function') navigator.vibrate(pat);
+      } catch (_) {}
+    },
+
+    playSwitchToWork() {
+      this.vibrate([16]);
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      // Alt+Tab 清脆切屏音 + 机械键盘咔哒
+      [520, 780].forEach((f, i) => {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'triangle';
+        const t = now + i * 0.035;
+        osc.frequency.setValueAtTime(f, t);
+        g.gain.setValueAtTime(0.16, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+        osc.connect(g).connect(this.ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.08);
+      });
+    },
+
+    playSwitchToPlay() {
+      this.vibrate([14]);
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      // 欢快 8-bit 开机上行双音
+      [440, 659.25, 880].forEach((f, i) => {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'square';
+        const t = now + i * 0.04;
+        osc.frequency.setValueAtTime(f, t);
+        g.gain.setValueAtTime(0.07, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+        osc.connect(g).connect(this.ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.1);
+      });
+    },
+
+    playFootstep(intensity) {
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(115 + intensity * 35, now);
+      osc.frequency.exponentialRampToValueAtTime(42, now + 0.11);
+      g.gain.setValueAtTime(0.12 + intensity * 0.14, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+      osc.connect(g).connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.13);
+    },
+
+    playDoorHandle() {
+      this.vibrate([25, 25, 25]);
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      [880, 1174].forEach((f, i) => {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sawtooth';
+        const t = now + i * 0.07;
+        osc.frequency.setValueAtTime(f, t);
+        g.gain.setValueAtTime(0.09, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+        osc.connect(g).connect(this.ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.1);
+      });
+    },
+
+    playClutch() {
+      this.vibrate([22, 30, 42]);
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      [659.25, 880, 1318.5].forEach((f, i) => {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'triangle';
+        const t = now + i * 0.055;
+        osc.frequency.setValueAtTime(f, t);
+        g.gain.setValueAtTime(0.2, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+        osc.connect(g).connect(this.ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.24);
+      });
+    },
+
+    playSafePass() {
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(523.25, now);
+      osc.frequency.exponentialRampToValueAtTime(783.99, now + 0.18);
+      g.gain.setValueAtTime(0.14, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      osc.connect(g).connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.24);
+    },
+
+    playCaught() {
+      this.vibrate([80, 40, 140]);
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      // 抓包警报 + 戏剧性低音砸地
+      [420, 310, 180].forEach((f, i) => {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sawtooth';
+        const t = now + i * 0.12;
+        osc.frequency.setValueAtTime(f, t);
+        osc.frequency.exponentialRampToValueAtTime(f * 0.65, t + 0.22);
+        g.gain.setValueAtTime(0.16, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+        osc.connect(g).connect(this.ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.27);
+      });
+    }
+  };
+
+  // =========================================================================
+  // 5. 游戏核心状态机
+  // =========================================================================
+  function loadBest() {
+    try {
+      const v = parseInt(localStorage.getItem(BEST_KEY) || '0', 10);
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+  function saveBest(v) {
+    try { localStorage.setItem(BEST_KEY, String(v)); } catch (_) {}
+  }
+  function pick(arr) {
+    return arr[Math.floor(Math.random() * arr.length)];
+  }
+
+  const state = {
+    phase: 'playing', // 'playing'（首屏直接开摸！）| 'caught_freeze' | 'gameover'
+    mode: 'play',     // 'play'（摸鱼打游戏）| 'work'（装忙写代码）
+    score: 0,
+    scoreFloat: 0,
+    best: loadBest(),
+    newBest: false,
+    wavesSurvived: 0,
+    clutchCount: 0,
+    slackingTime: 0,
+    comboSec: 0,
+    multiplier: 1,
+    idleWorkSec: 0,
+    paused: false,
+    firstTipVisible: true,
+    clock: 0,
+    switchFlash: 0,
+    freezeTimer: 0,
+    gameoverLockUntil: 0,
+
+    // 老板巡逻状态机
+    boss: {
+      state: 'away', // 'away' | 'approaching' | 'door_handle' | 'inspecting' | 'fake_pass' | 'fake_leave'
+      timer: 2.2,
+      duration: 2.2,
+      shadowX: 0,
+      doorOpen: 0,
+      footstepAccum: 0,
+      willFakePass: false,
+      willReturn: false,
+      clutchTriggered: false,
+      quote: '',
+      quoteTimer: 0
+    },
+
+    // 角色与气泡
+    whale: {
+      quote: '趁老板不在打一把！',
+      quoteTimer: 2.2,
+      quoteType: 'play',
+      bounce: 0
+    },
+
+    // 屏幕小游戏动画状态
+    miniGame: {
+      shipX: 0,
+      bullets: [],
+      codeScroll: 0
+    },
+
+    particles: [],
+    popups: [],
+    screenShake: 0,
+    flashAlpha: 0,
+    flashColor: '#FFD23F'
+  };
+
+  const MUTE_BTN = { x: 312, y: 44, w: 46, h: 46 };
+  const SWITCH_BTN = { x: 64, y: 970, w: 492, h: 92 };
+  const RESTART_BTN = { x: 108, y: 800, w: 384, h: 86 };
+
+  function setWhaleQuote(text, type, dur) {
+    state.whale.quote = text;
+    state.whale.quoteType = type || 'play';
+    state.whale.quoteTimer = dur || 1.7;
+  }
+
+  function setBossQuote(text, dur) {
+    state.boss.quote = text;
+    state.boss.quoteTimer = dur || 1.6;
+  }
+
+  function addPopup(x, y, text, color, size) {
+    state.popups.push({ x, y, text, color, size: size || 40, life: 1.0, maxLife: 1.0 });
+  }
+
+  function spawnParticles(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 110 + Math.random() * 240;
+      state.particles.push({
+        x, y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 120,
+        size: 5 + Math.random() * 6,
+        color,
+        life: 0.5 + Math.random() * 0.45,
+        maxLife: 0.95
+      });
+    }
+  }
+
+  function addScore(pts) {
+    state.scoreFloat += pts;
+    state.score = Math.floor(state.scoreFloat);
+    if (state.score > state.best) {
+      state.best = state.score;
+      state.newBest = true;
+      saveBest(state.best);
+    }
+  }
+
+  function scheduleNextBoss() {
+    const w = state.wavesSurvived;
+    const minWait = Math.max(1.25, 2.5 - w * 0.14);
+    const maxWait = Math.max(2.1, 3.8 - w * 0.18);
+    const wait = minWait + Math.random() * (maxWait - minWait);
+    state.boss.state = 'away';
+    state.boss.duration = wait;
+    state.boss.timer = wait;
+    state.boss.doorOpen = 0;
+    state.boss.clutchTriggered = false;
+  }
+
+  function resetGame() {
+    state.phase = 'playing';
+    state.mode = 'play';
+    state.score = 0;
+    state.scoreFloat = 0;
+    state.newBest = false;
+    state.wavesSurvived = 0;
+    state.clutchCount = 0;
+    state.slackingTime = 0;
+    state.comboSec = 0;
+    state.multiplier = 1;
+    state.idleWorkSec = 0;
+    state.switchFlash = 0;
+    state.screenShake = 0;
+    state.flashAlpha = 0;
+    state.particles = [];
+    state.popups = [];
+    state.boss.quote = '';
+    state.boss.quoteTimer = 0;
+    setWhaleQuote('趁老板不在打一把！', 'play', 2.0);
+    scheduleNextBoss();
+  }
+
+  function triggerCaught() {
+    if (state.phase !== 'playing') return;
+    state.phase = 'caught_freeze';
+    state.freezeTimer = 0.95;
+    state.screenShake = 0.45;
+    state.flashAlpha = 0.42;
+    state.flashColor = COLORS.dangerRed;
+    state.boss.doorOpen = 1;
+    setBossQuote(pick(QUOTES.caught), 2.5);
+    setWhaleQuote('完了！！忘记切屏了！！', 'danger', 2.2);
+    AudioEngine.playCaught();
+  }
+
+  function toggleMode() {
+    if (state.phase !== 'playing') return;
+    state.firstTipVisible = false;
+    state.switchFlash = 0.22;
+    state.whale.bounce = 1.0;
+
+    if (state.mode === 'play') {
+      state.mode = 'work';
+      state.idleWorkSec = 0;
+      AudioEngine.playSwitchToWork();
+
+      // 检查是否达成“贴脸极限卡点”！
+      if (state.boss.state === 'door_handle' && !state.boss.clutchTriggered) {
+        state.boss.clutchTriggered = true;
+        state.clutchCount += 1;
+        addScore(50);
+        AudioEngine.playClutch();
+        state.flashAlpha = 0.28;
+        state.flashColor = COLORS.yellow;
+        spawnParticles(360, 560, COLORS.yellow, 26);
+        addPopup(360, 495, '🔥 极限卡点 +50!', COLORS.yellow, 44);
+        setWhaleQuote(pick(QUOTES.clutch), 'clutch', 1.8);
+      } else {
+        setWhaleQuote(pick(QUOTES.work), 'work', 1.4);
+      }
+    } else {
+      state.mode = 'play';
+      state.idleWorkSec = 0;
+      AudioEngine.playSwitchToPlay();
+      setWhaleQuote(pick(QUOTES.play), 'play', 1.5);
+
+      // 如果老板正在检查，玩家居然切回打游戏 -> 当场抓包！
+      if (state.boss.state === 'inspecting') {
+        triggerCaught();
+      }
+    }
+  }
+
+  function getRank(score) {
+    if (score >= 600) return { title: '摸鱼董事长', badge: '👑', reason: '摸鱼手速已超越公司带宽，建议直接收购本公司' };
+    if (score >= 350) return { title: '带薪摸鱼王', badge: '🐳', reason: '老板刚转身你已开新局，HR 看了都直呼内行' };
+    if (score >= 150) return { title: '资深薪水小偷', badge: '☕', reason: 'Alt+Tab 键帽已磨平，但最终还是大意了' };
+    return { title: '光速抱纸箱', badge: '📦', reason: '工位还没坐热就被老板当场抓包，请签收离职单' };
+  }
+
+  // =========================================================================
+  // 6. 单击输入处理（严格主指单击 + 切后台自动暂停）
+  // =========================================================================
+  function getPt(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) / viewScale,
+      y: (e.clientY - rect.top) / viewScale
+    };
+  }
+  function inRect(p, r) {
+    return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.isPrimary === false) return;
+    e.preventDefault();
+    AudioEngine.unlock();
+    const pt = getPt(e);
+
+    if (inRect(pt, MUTE_BTN)) {
+      AudioEngine.muted = !AudioEngine.muted;
+      return;
+    }
+
+    if (state.phase === 'gameover') {
+      if (performance.now() < state.gameoverLockUntil) return;
+      if (inRect(pt, RESTART_BTN) || pt.x < SAFE_RIGHT) {
+        resetGame();
+      }
+      return;
+    }
+
+    if (state.phase === 'playing') {
+      toggleMode();
+    }
+  }, { passive: false });
+
+  document.addEventListener('visibilitychange', () => {
+    state.paused = document.hidden;
+    if (document.hidden && AudioEngine.ctx && AudioEngine.ctx.state === 'running') {
+      AudioEngine.ctx.suspend().catch(() => {});
+    } else if (!document.hidden && AudioEngine.ctx && AudioEngine.ctx.state === 'suspended' && !AudioEngine.muted) {
+      AudioEngine.ctx.resume().catch(() => {});
+    }
+  });
+  window.addEventListener('blur', () => { state.paused = true; });
+  window.addEventListener('focus', () => { state.paused = false; });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' && !e.repeat) {
+      e.preventDefault();
+      AudioEngine.unlock();
+      if (state.phase === 'gameover') {
+        if (performance.now() >= state.gameoverLockUntil) resetGame();
+      } else if (state.phase === 'playing') {
+        toggleMode();
+      }
+    }
+  });
+
+  // =========================================================================
+  // 7. 主更新循环
+  // =========================================================================
+  function update(dt) {
+    if (state.paused) return;
+    state.clock += dt;
+
+    if (state.switchFlash > 0) state.switchFlash = Math.max(0, state.switchFlash - dt * 2.2);
+    if (state.screenShake > 0) state.screenShake = Math.max(0, state.screenShake - dt);
+    if (state.flashAlpha > 0) state.flashAlpha = Math.max(0, state.flashAlpha - dt * 1.4);
+    if (state.whale.bounce > 0) state.whale.bounce = Math.max(0, state.whale.bounce - dt * 4.5);
+    if (state.whale.quoteTimer > 0) state.whale.quoteTimer = Math.max(0, state.whale.quoteTimer - dt);
+    if (state.boss.quoteTimer > 0) state.boss.quoteTimer = Math.max(0, state.boss.quoteTimer - dt);
+
+    // 粒子与飘字
+    for (let i = state.particles.length - 1; i >= 0; i--) {
+      const p = state.particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { state.particles.splice(i, 1); continue; }
+      p.vy += 640 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+    for (let i = state.popups.length - 1; i >= 0; i--) {
+      const pop = state.popups[i];
+      pop.life -= dt;
+      pop.y -= 62 * dt;
+      if (pop.life <= 0) state.popups.splice(i, 1);
+    }
+
+    // 抓包定格演出 -> 切结算单
+    if (state.phase === 'caught_freeze') {
+      state.freezeTimer -= dt;
+      if (state.freezeTimer <= 0) {
+        state.phase = 'gameover';
+        state.gameoverLockUntil = performance.now() + 420;
+      }
+      return;
+    }
+    if (state.phase !== 'playing') return;
+
+    // 电脑屏幕内小动画
+    state.miniGame.shipX = Math.sin(state.clock * 4.2) * 75;
+    state.miniGame.codeScroll = (state.miniGame.codeScroll + dt * 36) % 240;
+
+    // 摸鱼计分与倍率 / 装忙倦怠
+    if (state.mode === 'play') {
+      state.slackingTime += dt;
+      state.comboSec += dt;
+      state.idleWorkSec = 0;
+
+      if (state.comboSec >= 18) state.multiplier = 5;
+      else if (state.comboSec >= 11) state.multiplier = 3;
+      else if (state.comboSec >= 5) state.multiplier = 2;
+      else state.multiplier = 1;
+
+      addScore(14 * state.multiplier * dt);
+    } else {
+      // 老板不在时一直死装忙 -> 温和提示并缓慢掉倍率，防挂机苟分
+      if (state.boss.state === 'away') {
+        state.idleWorkSec += dt;
+        if (state.idleWorkSec > 2.2) {
+          state.comboSec = Math.max(0, state.comboSec - dt * 2.5);
+          if (state.comboSec < 5) state.multiplier = 1;
+        }
+      }
+    }
+
+    // 老板巡逻状态机
+    const b = state.boss;
+    b.timer -= dt;
+
+    if (b.state === 'away') {
+      b.doorOpen = Math.max(0, b.doorOpen - dt * 5);
+      if (b.timer <= 0) {
+        const w = state.wavesSurvived;
+        const dur = Math.max(0.75, 1.38 - w * 0.06);
+        b.state = 'approaching';
+        b.duration = dur;
+        b.timer = dur;
+        b.footstepAccum = 0;
+        b.willFakePass = w >= 2 && Math.random() < 0.22;
+        b.willReturn = w >= 3 && !b.willFakePass && Math.random() < 0.30;
+        b.clutchTriggered = false;
+      }
+    } else if (b.state === 'approaching') {
+      const progress = 1 - Math.max(0, b.timer) / b.duration;
+      b.shadowX = progress;
+      b.footstepAccum += dt;
+      const stepGap = Math.max(0.22, 0.42 - progress * 0.16);
+      if (b.footstepAccum >= stepGap) {
+        b.footstepAccum = 0;
+        AudioEngine.playFootstep(progress);
+      }
+
+      if (b.timer <= 0) {
+        if (b.willFakePass) {
+          b.state = 'fake_pass';
+          b.duration = 0.85;
+          b.timer = 0.85;
+          setBossQuote(pick(QUOTES.bossFake), 1.3);
+        } else {
+          b.state = 'door_handle';
+          b.duration = Math.max(0.42, 0.56 - state.wavesSurvived * 0.015);
+          b.timer = b.duration;
+          AudioEngine.playDoorHandle();
+        }
+      }
+    } else if (b.state === 'fake_pass') {
+      if (b.timer <= 0) {
+        scheduleNextBoss();
+      }
+    } else if (b.state === 'door_handle') {
+      if (b.timer <= 0) {
+        b.state = 'inspecting';
+        const dur = 1.05 + Math.random() * 0.7;
+        b.duration = dur;
+        b.timer = dur;
+        b.doorOpen = 1;
+
+        if (state.mode === 'play') {
+          triggerCaught();
+        } else {
+          setBossQuote(pick(QUOTES.bossOk), 1.4);
+        }
+      }
+    } else if (b.state === 'inspecting') {
+      b.doorOpen = Math.min(1, b.doorOpen + dt * 9);
+      if (state.mode === 'play') {
+        triggerCaught();
+        return;
+      }
+      if (b.timer <= 0) {
+        state.wavesSurvived += 1;
+        addScore(30);
+        AudioEngine.playSafePass();
+        addPopup(360, 440, '逃过一劫 +30', COLORS.safeGreen, 36);
+        spawnParticles(360, 460, COLORS.safeGreen, 14);
+
+        if (b.willReturn) {
+          b.willReturn = false;
+          b.state = 'fake_leave';
+          b.duration = 0.72;
+          b.timer = 0.72;
+          b.doorOpen = 0.15;
+        } else {
+          scheduleNextBoss();
+        }
+      }
+    } else if (b.state === 'fake_leave') {
+      b.doorOpen = Math.max(0, b.doorOpen - dt * 5);
+      if (b.timer <= 0) {
+        // 老板杀个回马枪！直接进入门把预警
+        b.state = 'door_handle';
+        b.duration = 0.48;
+        b.timer = 0.48;
+        b.clutchTriggered = false;
+        setBossQuote(pick(QUOTES.bossReturn), 1.5);
+        AudioEngine.playDoorHandle();
+      }
+    }
+  }
+
+  // =========================================================================
+  // 8. 渲染系统
+  // =========================================================================
+  function roundRect(c, x, y, w, h, r) {
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  function drawOfficeBackground() {
+    // 深蓝现代办公室墙面
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, COLORS.wallTop);
+    bg.addColorStop(0.55, COLORS.wallBot);
+    bg.addColorStop(1, '#0F223F');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // 墙面装饰线条与时钟
+    ctx.strokeStyle = 'rgba(126, 196, 247, 0.12)';
+    ctx.lineWidth = 2;
+    for (let x = 60; x < W; x += 120) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, 560);
+      ctx.stroke();
+    }
+
+    // 办公室磨砂玻璃门（居中在 x=360，顶部避开左上 HUD）
+    const doorX = 225;
+    const doorY = 232;
+    const doorW = 270;
+    const doorH = 290;
+
+    // 走廊门框与顶部警报指示灯
+    roundRect(ctx, doorX - 12, doorY - 12, doorW + 24, doorH + 16, 14);
+    ctx.fillStyle = '#1E3A63';
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = COLORS.ink;
+    ctx.stroke();
+
+    // 顶部状态警报灯条
+    const b = state.boss;
+    const isDanger = b.state === 'door_handle' || b.state === 'inspecting' || state.phase === 'caught_freeze';
+    const isWarn = b.state === 'approaching' || b.state === 'fake_leave';
+    let lampColor = '#2ECC71';
+    let statusLabel = '🟢 安全摸鱼中';
+    if (isDanger) {
+      lampColor = COLORS.dangerRed;
+      statusLabel = b.state === 'door_handle' ? '🚨 门把动了！快切屏！' : '👀 老板正在盯屏！';
+    } else if (isWarn) {
+      lampColor = COLORS.yellow;
+      statusLabel = b.state === 'fake_leave' ? '⚠️ 老板好像没走远…' : '👣 走廊传来脚步声…';
+    } else if (b.state === 'fake_pass') {
+      lampColor = '#7EC4F7';
+      statusLabel = '💧 虚惊一场，只是路过';
+    }
+
+    roundRect(ctx, 210, 174, 300, 44, 22);
+    ctx.fillStyle = isDanger && Math.sin(state.clock * 24) > 0 ? '#7A1111' : 'rgba(10, 22, 43, 0.85)';
+    ctx.fill();
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = lampColor;
+    ctx.stroke();
+
+    ctx.fillStyle = lampColor;
+    ctx.font = '900 22px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(statusLabel, 360, 197);
+
+    // 门内走廊背景（当门打开时可见）
+    ctx.save();
+    roundRect(ctx, doorX, doorY, doorW, doorH, 8);
+    ctx.clip();
+
+    ctx.fillStyle = '#0A1930';
+    ctx.fillRect(doorX, doorY, doorW, doorH);
+
+    // 推开门后，老板探头！
+    if (b.doorOpen > 0.05) {
+      const bossImg = getSprite('boss');
+      const slide = (1 - b.doorOpen) * 140;
+      if (bossImg) {
+        ctx.drawImage(bossImg, doorX + 20 + slide, doorY + 14, 240, 265);
+      } else {
+        ctx.fillStyle = '#E5B89B';
+        ctx.beginPath();
+        ctx.arc(doorX + 140 + slide, doorY + 120, 62, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 磨砂玻璃门扇（随 doorOpen 向左滑动打开）
+    const slideX = -b.doorOpen * (doorW - 28);
+    ctx.save();
+    ctx.translate(slideX, 0);
+
+    const glassGrad = ctx.createLinearGradient(doorX, doorY, doorX, doorY + doorH);
+    glassGrad.addColorStop(0, isDanger ? 'rgba(255, 80, 70, 0.35)' : 'rgba(180, 220, 255, 0.25)');
+    glassGrad.addColorStop(1, 'rgba(120, 175, 230, 0.16)');
+    ctx.fillStyle = glassGrad;
+    ctx.fillRect(doorX, doorY, doorW, doorH);
+
+    // 磨砂玻璃斜高光
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+    ctx.beginPath();
+    ctx.moveTo(doorX + 35, doorY);
+    ctx.lineTo(doorX + 95, doorY);
+    ctx.lineTo(doorX + 20, doorY + doorH);
+    ctx.lineTo(doorX - 40, doorY + doorH);
+    ctx.closePath();
+    ctx.fill();
+
+    // 走廊老板黑影（approaching / door_handle / fake_pass 时透出磨砂门）
+    if (b.state === 'approaching' || b.state === 'door_handle' || b.state === 'fake_pass') {
+      const prog = b.state === 'door_handle' ? 1 : (b.state === 'fake_pass' ? 1.25 : b.shadowX);
+      const sx = doorX + doorW + 40 - prog * (doorW * 0.68);
+      const sc = 0.55 + Math.min(1, prog) * 0.55;
+      const bob = Math.abs(Math.sin(state.clock * 12)) * 10;
+      ctx.fillStyle = b.state === 'door_handle' ? 'rgba(15, 8, 12, 0.72)' : 'rgba(10, 20, 38, 0.55)';
+      ctx.beginPath();
+      ctx.arc(sx, doorY + 125 - bob, 44 * sc, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(sx, doorY + 235 - bob, 72 * sc, 85 * sc, 0, Math.PI, 0);
+      ctx.fill();
+
+      // 脚步声视觉波纹（静音也能看懂！）
+      if (b.state === 'approaching') {
+        const ring = (state.clock * 3.5) % 1;
+        ctx.strokeStyle = `rgba(255, 210, 63, ${1 - ring})`;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(sx, doorY + 250, 20 + ring * 60, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // 门把手（door_handle 时向下压并红光闪烁）
+    const handleAngle = b.state === 'door_handle' ? 0.45 : 0;
+    ctx.save();
+    ctx.translate(doorX + doorW - 34, doorY + doorH * 0.55);
+    ctx.rotate(handleAngle);
+    ctx.fillStyle = b.state === 'door_handle' ? COLORS.dangerRed : '#FFD23F';
+    ctx.strokeStyle = COLORS.ink;
+    ctx.lineWidth = 3;
+    roundRect(ctx, -26, -7, 34, 14, 7);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // 门框边缘
+    ctx.strokeStyle = '#3A669E';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(doorX, doorY, doorW, doorH);
+    ctx.restore(); // end door slide
+    ctx.restore(); // end door clip
+
+    // 老板台词气泡（位于门上方偏右）
+    if (b.quoteTimer > 0 && b.quote) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, b.quoteTimer * 2);
+      ctx.font = 'bold 22px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      const tw = ctx.measureText(b.quote).width;
+      const bw = Math.max(150, tw + 34);
+      const bx = Math.min(SAFE_RIGHT - bw - 8, 360 - bw / 2);
+      const by = doorY + 12;
+      roundRect(ctx, bx, by, bw, 46, 18);
+      ctx.fillStyle = state.phase === 'caught_freeze' ? '#FFE5E5' : '#FFFDF2';
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = state.phase === 'caught_freeze' ? COLORS.dangerRed : COLORS.ink;
+      ctx.stroke();
+      ctx.fillStyle = COLORS.ink;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(b.quote, bx + bw / 2, by + 24);
+      ctx.restore();
+    }
+
+    // 办公桌面（下方 y: 520..1280）
+    const deskGrad = ctx.createLinearGradient(0, 520, 0, H);
+    deskGrad.addColorStop(0, '#B98A5C');
+    deskGrad.addColorStop(0.28, COLORS.deskTop);
+    deskGrad.addColorStop(1, '#7D5533');
+    ctx.fillStyle = deskGrad;
+    ctx.fillRect(0, 520, W, H - 520);
+
+    ctx.fillStyle = '#0A162B';
+    ctx.fillRect(0, 518, W, 6);
+  }
+
+  function drawMonitorAndWhale() {
+    // 1. 桌面双模大显示器（居中 x=360，玩家一眼看清当前状态）
+    const mx = 165;
+    const my = 492;
+    const mw = 390;
+    const mh = 224;
+
+    // 显示器底座
+    ctx.fillStyle = '#1E2D45';
+    ctx.strokeStyle = COLORS.ink;
+    ctx.lineWidth = 5;
+    ctx.fillRect(334, my + mh - 6, 52, 44);
+    ctx.strokeRect(334, my + mh - 6, 52, 44);
+
+    // 显示器外框
+    roundRect(ctx, mx, my, mw, mh, 18);
+    ctx.fillStyle = '#182538';
+    ctx.fill();
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = COLORS.ink;
+    ctx.stroke();
+
+    // 屏幕内容区
+    const sx = mx + 14;
+    const sy = my + 14;
+    const sw = mw - 28;
+    const sh = mh - 28;
+
+    ctx.save();
+    roundRect(ctx, sx, sy, sw, sh, 10);
+    ctx.clip();
+
+    if (state.mode === 'play') {
+      // 炫彩街机摸鱼游戏屏幕
+      const g = ctx.createLinearGradient(sx, sy, sx + sw, sy + sh);
+      g.addColorStop(0, '#2B1055');
+      g.addColorStop(1, '#581C87');
+      ctx.fillStyle = g;
+      ctx.fillRect(sx, sy, sw, sh);
+
+      // 彩色霓虹网格
+      ctx.strokeStyle = 'rgba(255, 94, 200, 0.25)';
+      ctx.lineWidth = 2;
+      for (let i = 0; i < 6; i++) {
+        const y = sy + ((i * 34 + state.clock * 80) % sh);
+        ctx.beginPath();
+        ctx.moveTo(sx, y);
+        ctx.lineTo(sx + sw, y);
+        ctx.stroke();
+      }
+
+      // 像素小飞船 + 敌人 + 子弹
+      const shipX = sx + sw / 2 + state.miniGame.shipX;
+      const shipY = sy + sh - 36;
+      ctx.fillStyle = '#00F5D4';
+      ctx.beginPath();
+      ctx.moveTo(shipX, shipY - 18);
+      ctx.lineTo(shipX - 18, shipY + 14);
+      ctx.lineTo(shipX + 18, shipY + 14);
+      ctx.closePath();
+      ctx.fill();
+
+      // 发射激光子弹
+      for (let i = 0; i < 3; i++) {
+        const by = shipY - 24 - ((state.clock * 260 + i * 55) % 130);
+        ctx.fillStyle = COLORS.yellow;
+        ctx.fillRect(shipX - 3, by, 6, 14);
+      }
+
+      // 像素怪兽排
+      for (let i = 0; i < 5; i++) {
+        const ex = sx + 48 + i * 66 + Math.sin(state.clock * 3 + i) * 14;
+        const ey = sy + 44 + Math.cos(state.clock * 4 + i) * 6;
+        ctx.fillStyle = i % 2 === 0 ? '#FF5E7E' : '#FFD23F';
+        roundRect(ctx, ex - 16, ey - 12, 32, 24, 6);
+        ctx.fill();
+      }
+
+      // 左上角游戏徽标
+      roundRect(ctx, sx + 10, sy + 10, 128, 26, 8);
+      ctx.fillStyle = 'rgba(255, 210, 63, 0.92)';
+      ctx.fill();
+      ctx.fillStyle = COLORS.ink;
+      ctx.font = '900 15px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('🎮 摸鱼大作战', sx + 74, sy + 23);
+    } else {
+      // 严肃深色 IDE 写代码屏幕
+      ctx.fillStyle = COLORS.codeBg;
+      ctx.fillRect(sx, sy, sw, sh);
+
+      // 顶部标签栏
+      ctx.fillStyle = '#1E293B';
+      ctx.fillRect(sx, sy, sw, 26);
+      ctx.fillStyle = '#94A3B8';
+      ctx.font = 'bold 13px monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('main.ts  •  VSCode (认真工作中)', sx + 12, sy + 13);
+
+      // 滚动代码行
+      ctx.font = '14px monospace';
+      for (let i = 0; i < 9; i++) {
+        const line = CODE_LINES[(i + Math.floor(state.miniGame.codeScroll / 24)) % CODE_LINES.length];
+        const ly = sy + 42 + i * 19;
+        ctx.fillStyle = i % 3 === 0 ? '#38BDF8' : (i % 3 === 1 ? '#4ADE80' : '#E2E8F0');
+        ctx.fillText(line, sx + 14, ly);
+      }
+
+      // 右下角绿色编译通过标记
+      roundRect(ctx, sx + sw - 118, sy + sh - 32, 108, 24, 6);
+      ctx.fillStyle = 'rgba(46, 204, 113, 0.9)';
+      ctx.fill();
+      ctx.fillStyle = COLORS.ink;
+      ctx.font = '900 13px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('✔ 认真写代码', sx + sw - 64, sy + sh - 20);
+    }
+
+    // 切屏瞬间白光闪过
+    if (state.switchFlash > 0) {
+      ctx.fillStyle = `rgba(255,255,255,${state.switchFlash * 2.2})`;
+      ctx.fillRect(sx, sy, sw, sh);
+    }
+    ctx.restore();
+
+    // 2. 前景居中 Q 版打工人大肥鲸（x=360，脚/腰坐落于工位前景）
+    const spriteKey = state.phase === 'caught_freeze' || state.phase === 'gameover'
+      ? 'caught'
+      : (state.mode === 'play' ? 'play' : 'work');
+    const sprite = getSprite(spriteKey);
+
+    const anchorX = 360;
+    const anchorY = 936;
+    let scaleX = 1;
+    let scaleY = 1;
+    let tilt = 0;
+    let bobY = 0;
+
+    if (spriteKey === 'play') {
+      tilt = Math.sin(state.clock * 7.5) * 0.045;
+      bobY = Math.abs(Math.sin(state.clock * 7.5)) * -7;
+      scaleX = 1 + Math.sin(state.clock * 7.5) * 0.025;
+      scaleY = 1 - Math.sin(state.clock * 7.5) * 0.025;
+    } else if (spriteKey === 'work') {
+      // 高频微颤假装疯狂敲键盘
+      bobY = Math.sin(state.clock * 28) * 2;
+    } else {
+      // 抓包震颤
+      tilt = Math.sin(state.clock * 45) * 0.06;
+    }
+
+    if (state.whale.bounce > 0) {
+      const b = Math.sin(state.whale.bounce * Math.PI);
+      scaleX += b * 0.09;
+      scaleY -= b * 0.08;
+    }
+
+    // 桌面投影
+    ctx.fillStyle = 'rgba(10, 22, 43, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(anchorX, anchorY - 4, 108, 22, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.translate(anchorX, anchorY + bobY);
+    ctx.rotate(tilt);
+    ctx.scale(scaleX, scaleY);
+    if (sprite) {
+      const sz = 290;
+      ctx.drawImage(sprite, -sz / 2, -sz + 14, sz, sz);
+    }
+    ctx.restore();
+
+    // 3. 大肥鲸漫画台词气泡
+    if (state.whale.quoteTimer > 0 && state.whale.quote) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, state.whale.quoteTimer * 2.2);
+      ctx.font = 'bold 24px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      const tw = ctx.measureText(state.whale.quote).width;
+      const bw = Math.max(160, tw + 38);
+      const bx = Math.min(SAFE_RIGHT - bw - 6, Math.max(24, 360 - bw / 2));
+      const by = 626;
+      roundRect(ctx, bx, by, bw, 50, 20);
+      ctx.fillStyle = state.whale.quoteType === 'danger' ? '#FFE5E5' : (state.whale.quoteType === 'clutch' ? '#FFF8CC' : '#FFFFFF');
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = COLORS.ink;
+      ctx.stroke();
+
+      ctx.fillStyle = COLORS.ink;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(state.whale.quote, bx + bw / 2, by + 26);
+      ctx.restore();
+    }
+  }
+
+  function drawSwitchControl() {
+    const r = SWITCH_BTN;
+    const isPlay = state.mode === 'play';
+
+    ctx.save();
+    // 按钮投影
+    roundRect(ctx, r.x, r.y + 7, r.w, r.h, 46);
+    ctx.fillStyle = 'rgba(7, 16, 32, 0.55)';
+    ctx.fill();
+
+    // 主按钮（摸鱼时显眼警告黄提醒随时切代码，装忙时亮蓝提醒随时切回摸鱼）
+    const urgent = isPlay && (state.boss.state === 'door_handle' || state.boss.state === 'approaching');
+    const pulse = urgent ? (1 + Math.sin(state.clock * 16) * 0.03) : 1;
+    ctx.translate(r.x + r.w / 2, r.y + r.h / 2);
+    ctx.scale(pulse, pulse);
+
+    roundRect(ctx, -r.w / 2, -r.h / 2, r.w, r.h, 46);
+    const grad = ctx.createLinearGradient(0, -r.h / 2, 0, r.h / 2);
+    if (isPlay) {
+      grad.addColorStop(0, urgent ? '#FF6B6B' : '#FFE066');
+      grad.addColorStop(1, urgent ? '#E52E2E' : '#F5B800');
+    } else {
+      grad.addColorStop(0, '#66C7FF');
+      grad.addColorStop(1, '#2D88D6');
+    }
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = COLORS.ink;
+    ctx.stroke();
+
+    ctx.fillStyle = urgent || !isPlay ? COLORS.white : COLORS.ink;
+    ctx.font = '900 32px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const btnText = isPlay
+      ? (urgent ? '🚨 快点！秒切写代码！' : '⌨️ 单击切回写代码')
+      : '🎮 单击继续快乐摸鱼';
+    ctx.fillText(btnText, 0, 2);
+    ctx.restore();
+
+    // 底部辅助小字（位于按钮正下方，严格在 y < 1095 安全区内）
+    ctx.fillStyle = 'rgba(234, 246, 255, 0.9)';
+    ctx.font = 'bold 19px sans-serif';
+    ctx.textAlign = 'center';
+    const sub = state.mode === 'work' && state.boss.state === 'away' && state.idleWorkSec > 1.8
+      ? '💡 老板走了！快点切回摸鱼继续攒分~'
+      : '点屏幕任意处秒切 · 门把动时切屏触发极限卡点 +50🔥';
+    ctx.fillText(sub, r.x + r.w / 2, r.y + r.h + 26);
+  }
+
+  function drawHUD() {
+    ctx.save();
+    // 标题 + 静音按钮
+    ctx.fillStyle = COLORS.white;
+    ctx.font = '900 28px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('大肥鲸切屏摸鱼', 30, 66);
+
+    roundRect(ctx, MUTE_BTN.x, MUTE_BTN.y, MUTE_BTN.w, MUTE_BTN.h, 14);
+    ctx.fillStyle = 'rgba(10, 22, 43, 0.7)';
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = 'rgba(234, 246, 255, 0.4)';
+    ctx.stroke();
+    ctx.font = '24px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(AudioEngine.muted ? '🔇' : '🔊', MUTE_BTN.x + MUTE_BTN.w / 2, MUTE_BTN.y + MUTE_BTN.h / 2 + 1);
+
+    // 左上精简计分卡（x: 30..360, y: 96..164，完全不碰门和警报灯！）
+    roundRect(ctx, 30, 96, 330, 68, 18);
+    ctx.fillStyle = 'rgba(9, 22, 46, 0.8)';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(126, 196, 247, 0.45)';
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#9ECBF2';
+    ctx.font = 'bold 18px sans-serif';
+    ctx.fillText('摸鱼分', 46, 118);
+
+    ctx.fillStyle = COLORS.yellow;
+    ctx.font = '900 36px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText(String(state.score), 46, 146);
+
+    ctx.fillStyle = '#CBE4FA';
+    ctx.font = 'bold 17px sans-serif';
+    ctx.fillText(`逃脱 ${state.wavesSurvived} 波`, 176, 118);
+    ctx.fillText(`最高 ${state.best}`, 176, 146);
+
+    // 倍率徽章（放计分卡右侧，避开右侧 1/6 安全区）
+    if (state.multiplier > 1) {
+      roundRect(ctx, 372, 102, 152, 54, 27);
+      ctx.fillStyle = state.multiplier >= 3 ? '#FF5722' : '#2669B2';
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = COLORS.yellow;
+      ctx.stroke();
+      ctx.fillStyle = COLORS.white;
+      ctx.font = '900 22px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(`🔥 快乐 ×${state.multiplier}`, 448, 130);
+    }
+
+    // 危险红框脉冲
+    if (state.boss.state === 'door_handle' || state.phase === 'caught_freeze') {
+      const a = 0.22 + Math.sin(state.clock * 18) * 0.12;
+      ctx.strokeStyle = `rgba(255, 59, 48, ${a})`;
+      ctx.lineWidth = 24;
+      ctx.strokeRect(0, 0, W, H);
+    }
+
+    ctx.restore();
+  }
+
+  function drawGameOver() {
+    if (state.phase !== 'gameover') return;
+    const rank = getRank(state.score);
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(5, 12, 26, 0.78)';
+    ctx.fillRect(0, 0, W, H);
+
+    // 搞笑《大厂辞退 / 摸鱼战绩通知书》（避开右侧 1/6 与底部安全区）
+    const cardX = 44;
+    const cardY = 188;
+    const cardW = 516;
+    const cardH = 730;
+    const cx = cardX + cardW / 2;
+
+    roundRect(ctx, cardX, cardY, cardW, cardH, 30);
+    ctx.fillStyle = '#FFFDF5';
+    ctx.fill();
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = COLORS.dangerRed;
+    ctx.stroke();
+
+    // 顶部红色公文抬头条
+    roundRect(ctx, cardX + 20, cardY + 22, cardW - 40, 62, 16);
+    ctx.fillStyle = COLORS.dangerRed;
+    ctx.fill();
+    ctx.fillStyle = COLORS.white;
+    ctx.font = '900 30px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('🚨 摸鱼被抓 · 离职通知书', cx, cardY + 54);
+
+    // 总分
+    ctx.fillStyle = '#5B6B82';
+    ctx.font = 'bold 22px sans-serif';
+    ctx.fillText('本局带薪摸鱼总分', cx, cardY + 122);
+
+    ctx.fillStyle = COLORS.ink;
+    ctx.font = '900 104px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText(String(state.score), cx, cardY + 204);
+
+    if (state.newBest && state.score > 0) {
+      roundRect(ctx, cx + 92, cardY + 148, 118, 34, 17);
+      ctx.fillStyle = COLORS.dangerRed;
+      ctx.fill();
+      ctx.fillStyle = COLORS.white;
+      ctx.font = '900 17px sans-serif';
+      ctx.fillText('新纪录!', cx + 151, cardY + 166);
+    }
+
+    // 称号印章
+    roundRect(ctx, cardX + 58, cardY + 278, cardW - 116, 70, 35);
+    ctx.fillStyle = '#123A6D';
+    ctx.fill();
+    ctx.fillStyle = COLORS.yellow;
+    ctx.font = '900 32px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillText(`${rank.badge} ${rank.title}`, cx, cardY + 314);
+
+    ctx.fillStyle = '#334155';
+    ctx.font = 'bold 20px sans-serif';
+    ctx.fillText(rank.reason, cx, cardY + 378);
+
+    // 三项战绩
+    const stats = [
+      { label: '逃过老板', val: `${state.wavesSurvived} 波` },
+      { label: '极限卡点', val: `${state.clutchCount} 次` },
+      { label: '历史最高', val: `${state.best} 分` }
+    ];
+    stats.forEach((st, idx) => {
+      const bw = 148;
+      const bx = cardX + 26 + idx * (bw + 10);
+      const by = cardY + 412;
+      roundRect(ctx, bx, by, bw, 94, 16);
+      ctx.fillStyle = '#EEF4FB';
+      ctx.fill();
+      ctx.fillStyle = '#64748B';
+      ctx.font = 'bold 18px sans-serif';
+      ctx.fillText(st.label, bx + bw / 2, by + 28);
+      ctx.fillStyle = COLORS.ink;
+      ctx.font = '900 26px sans-serif';
+      ctx.fillText(st.val, bx + bw / 2, by + 66);
+    });
+
+    // 评论区晒单引导
+    ctx.fillStyle = '#D97706';
+    ctx.font = 'bold 21px sans-serif';
+    ctx.fillText('💬 截图去评论区晒离职单，看谁摸最久！', cx, cardY + 550);
+
+    // 再来一局按钮
+    roundRect(ctx, RESTART_BTN.x, RESTART_BTN.y, RESTART_BTN.w, RESTART_BTN.h, 43);
+    const btnGrad = ctx.createLinearGradient(0, RESTART_BTN.y, 0, RESTART_BTN.y + RESTART_BTN.h);
+    btnGrad.addColorStop(0, '#FFE066');
+    btnGrad.addColorStop(1, '#F5B800');
+    ctx.fillStyle = btnGrad;
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = COLORS.ink;
+    ctx.stroke();
+
+    ctx.fillStyle = COLORS.ink;
+    ctx.font = '900 32px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillText('单击重新入职摸鱼', RESTART_BTN.x + RESTART_BTN.w / 2, RESTART_BTN.y + RESTART_BTN.h / 2 + 2);
+
+    ctx.restore();
+  }
+
+  function drawEffects() {
+    state.particles.forEach((p) => {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    state.popups.forEach((pop) => {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, pop.life / 0.35);
+      ctx.font = `900 ${pop.size}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = 7;
+      ctx.strokeStyle = COLORS.ink;
+      ctx.strokeText(pop.text, pop.x, pop.y);
+      ctx.fillStyle = pop.color;
+      ctx.fillText(pop.text, pop.x, pop.y);
+      ctx.restore();
+    });
+
+    if (state.flashAlpha > 0) {
+      ctx.save();
+      ctx.globalAlpha = state.flashAlpha;
+      ctx.fillStyle = state.flashColor;
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    }
+  }
+
+  function render() {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    if (state.screenShake > 0) {
+      const mag = state.screenShake * 18;
+      ctx.translate((Math.random() - 0.5) * mag, (Math.random() - 0.5) * mag);
+    }
+
+    drawOfficeBackground();
+    drawMonitorAndWhale();
+    drawSwitchControl();
+    drawHUD();
+    drawEffects();
+    drawGameOver();
+
+    ctx.restore();
+  }
+
+  window.__MOYU_GAME__ = { state, resetGame, toggleMode, triggerCaught };
+
+  resetGame();
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
